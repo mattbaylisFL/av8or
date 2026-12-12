@@ -10,10 +10,13 @@
 
 from flask import Flask, render_template, jsonify, send_from_directory, send_file, request, redirect
 import json
+import logging
 import os
 import sys
 import time
 from io import BytesIO
+
+logger = logging.getLogger(__name__)
 
 # Ensure the parent directory is on sys.path so `config` and `utilities` resolve
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -534,7 +537,7 @@ def location_set():
 
             weather_data.notify_radar_center_changed(lat, lon)
         except Exception:
-            print("Weather/timezone refresh after location save failed")
+            logger.exception("Weather/timezone refresh after location save failed")
         try:
             from display.round_touch import settings as display_settings
 
@@ -693,7 +696,7 @@ def favourites_select():
 
             weather_data.notify_radar_center_changed(lat, lon)
         except Exception:
-            print("Weather/timezone refresh after favourite select failed")
+            logger.exception("Weather/timezone refresh after favourite select failed")
         try:
             from display.round_touch import settings as display_settings
 
@@ -2542,6 +2545,14 @@ if __name__ == "__main__":
         from utilities.app_logging import configure_app_logging
 
         configure_app_logging()
+    except Exception:
+        pass
+    # As its own systemd unit the portal no longer inherits TZDIR from
+    # flightscnr.py; apply the same bundled-tzdata choice (idempotent).
+    try:
+        from utilities.tz_data import apply_newest_tzdata
+
+        apply_newest_tzdata()
     except Exception:
         pass
     app.run(host="0.0.0.0", port=WEB_PORT, debug=False)
