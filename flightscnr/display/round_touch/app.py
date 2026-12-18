@@ -82,13 +82,13 @@ from display.round_touch.screens import (
     fire_detail,
     earthquake_detail,
     flight_detail,
-    forecast,
     airport_ground,
     info,
     moon,
     radar,
     tracked,
     update_notes,
+    wifi_picker,
     wifi_setup as wifi_setup_screen,
 )
 from display.round_touch import live_map
@@ -104,7 +104,6 @@ SCREEN_FIRE = "fire_detail"
 SCREEN_QUAKE = "earthquake_detail"
 SCREEN_SETTINGS = "settings"
 SCREEN_DETAILS = "details"
-SCREEN_CLOCK = "clock"
 SCREEN_ANALOG_CLOCK = "analog_clock"
 SCREEN_ANALOG_NIGHT = "analog_clock_night"
 SCREEN_FLIEGER_CLOCK = "flieger_clock"
@@ -115,7 +114,7 @@ SCREEN_ISS = "iss"
 # the dial back to radar. The ISS screen beside the board uses the same
 # hold, including the pin that cancels it.
 FLIP_BOARD_TIMEOUT_S = 60.0
-SCREEN_FORECAST = "forecast"
+SCREEN_CLOCK = "clock"  # digital clock with current weather and 5-day trend
 SCREEN_AIRPORT = "airport_ground"
 SCREEN_TRACKED = "tracked"
 SCREEN_LIVE = "live_tracking"
@@ -290,7 +289,9 @@ class RoundTouchDisplay:
         self._secondary_activity = time.time()
         self._boot_until = time.time() + BOOT_SPLASH_S
         self._wifi_setup_mode = False
-        self._pending_wifi_setup = False
+        # None while the boot probe is still running (see _run_boot_wifi_probe).
+        self._pending_wifi_setup: bool | None = None
+        self._wifi_probe_late = False
         self._last_wifi_setup_poll = 0.0
         self._wifi_setup_redraw = False
         self._wifi_try_saved_busy = False
@@ -429,11 +430,6 @@ class RoundTouchDisplay:
         flap_sound.prepare_async()
 
         radar._init_sweep()
-        try:
-            enter_setup = bool(wifi_setup_util.should_enter_setup_at_boot())
-        except Exception:
-            logger.exception("Wi-Fi setup probe failed")
-            enter_setup = False
         # Require Accept every boot (not skipped after a prior accept).
         # No FR24/AIS/ATC/chime/maps/update-check until _accept_safety_disclaimer().
         self.screen = SCREEN_DISCLAIMER
@@ -442,7 +438,11 @@ class RoundTouchDisplay:
         self._disclaimer_deadline: float | None = None
         self._disclaimer_countdown_armed = False
         self._update_check_started = False
-        self._pending_wifi_setup = enter_setup
+        # Probe Wi-Fi off the UI thread: with a saved-but-unreachable network it
+        # waits ~25 s, which used to hold a blank window before the splash.
+        Thread(
+            target=self._run_boot_wifi_probe, name="wifi-boot-probe", daemon=True
+        ).start()
         self._migrate_off_hours_dim()
         self._apply_brightness()
         self._safe_draw()
@@ -603,7 +603,12 @@ class RoundTouchDisplay:
             wifi_setup_util.clear_wifi_connected_flag()
         except Exception:
             pass
-        if not self._wifi_ap_starting and not wifi_setup_util.client_join_busy():
+        # The hotspot may already be up (started behind the disclaimer).
+        if (
+            not self._wifi_ap_starting
+            and not wifi_setup_util.client_join_busy()
+            and not wifi_setup_util.ap_radio_active()
+        ):
             self._wifi_ap_starting = True
             Thread(
                 target=self._ensure_wifi_setup_ap,
@@ -611,6 +616,41 @@ class RoundTouchDisplay:
                 daemon=True,
             ).start()
         self._wifi_setup_redraw = True
+
+    def _run_boot_wifi_probe(self) -> None:
+        """Decide whether this boot needs the setup hotspot (worker thread).
+
+        When it does, bring the hotspot up while the disclaimer is still on
+        screen, so the QR page works the moment Accept is tapped. Only the
+        radio changes here: the screen stays on the disclaimer and no session
+        work starts until Accept.
+        """
+        try:
+            want = bool(wifi_setup_util.should_enter_setup_at_boot())
+        except Exception:
+            logger.exception("Wi-Fi setup probe failed")
+            want = False
+        self._pending_wifi_setup = want
+        if (
+            want
+            and not self._session_unlocked
+            and not self._wifi_ap_starting
+            and not wifi_setup_util.skip_requested()
+        ):
+            logger.info("Wi-Fi setup needed — starting hotspot behind the disclaimer")
+            self._wifi_ap_starting = True
+            self._ensure_wifi_setup_ap()
+
+    def _tick_boot_wifi_probe(self) -> None:
+        """Act on a boot probe that finished after Accept (main thread)."""
+        if not self._wifi_probe_late or self._pending_wifi_setup is None:
+            return
+        self._wifi_probe_late = False
+        want = self._pending_wifi_setup
+        self._pending_wifi_setup = False
+        if want and not self._wifi_setup_mode and self.screen != SCREEN_WIFI_SETUP:
+            self._enter_wifi_setup(reason="boot-probe")
+            self._safe_draw()
 
     def _ensure_wifi_setup_ap(self) -> None:
         """Start the setup hotspot off the UI thread (never call pygame here)."""
@@ -724,13 +764,14 @@ class RoundTouchDisplay:
             )
         self._start_session_after_disclaimer()
         want_wifi = self._pending_wifi_setup
-        self._pending_wifi_setup = False
-        if not want_wifi:
-            try:
-                want_wifi = bool(wifi_setup_util.should_enter_setup_at_boot())
-            except Exception:
-                logger.exception("Wi-Fi setup probe after disclaimer failed")
-                want_wifi = False
+        if want_wifi is None:
+            # Probe still running. Nothing saved and no cable means setup for
+            # sure, so show the QR now; otherwise go on and let the probe's
+            # answer open setup when it lands (_tick_boot_wifi_probe).
+            want_wifi = self._quick_needs_wifi_setup()
+            self._wifi_probe_late = not want_wifi
+        else:
+            self._pending_wifi_setup = False
         if want_wifi:
             self._enter_wifi_setup(reason="post-disclaimer")
         else:
@@ -741,6 +782,22 @@ class RoundTouchDisplay:
             earthquake_overlay.request_refresh(force=True)
             self._open_screen(SCREEN_RADAR)
         self._safe_draw()
+
+    @staticmethod
+    def _quick_needs_wifi_setup() -> bool:
+        """Fast check used at Accept while the boot probe is still running."""
+        try:
+            if wifi_setup_util.skip_requested():
+                return False
+            if wifi_setup_util.force_requested():
+                return True
+            return (
+                not wifi_setup_util.saved_client_wifi_names()
+                and not wifi_setup_util.ethernet_up()
+            )
+        except Exception:
+            logger.debug("Quick Wi-Fi setup check failed", exc_info=True)
+            return False
 
     def _tick_disclaimer(self) -> None:
         """Arm / expire remembered auto-continue while the gate is up."""
@@ -1257,8 +1314,6 @@ class RoundTouchDisplay:
             self._scroll.max_offset = update_notes.draw_update_notes(
                 self.surface, self._scroll.offset
             )
-        elif self.screen == SCREEN_CLOCK:
-            clock.draw_clock(self.surface)
         elif self.screen == SCREEN_ANALOG_CLOCK:
             analog_clock.draw_analog_clock(self.surface)
         elif self.screen == SCREEN_ANALOG_NIGHT:
@@ -1274,8 +1329,8 @@ class RoundTouchDisplay:
             self._scroll.max_offset = iss_screen.draw_iss(
                 self.surface, scroll_offset=self._scroll.offset
             )
-        elif self.screen == SCREEN_FORECAST:
-            forecast.draw_forecast(self.surface)
+        elif self.screen == SCREEN_CLOCK:
+            clock.draw_clock(self.surface)
         elif self.screen == SCREEN_AIRPORT:
             airport_ground.draw(self.surface, self._airport_flights())
         elif self.screen == SCREEN_TRACKED:
@@ -1330,9 +1385,7 @@ class RoundTouchDisplay:
         elif self._manual_screen_off:
             power_menu.clear_icon()
         elif self.screen == SCREEN_CLOCK:
-            rects = nav.footer_button_rects(1)
-            if rects:
-                power_menu.draw_icon(self.surface, *rects[0].center)
+            power_menu.register_icon(clock.power_button_rect())
         elif self.screen == SCREEN_DETAILS:
             power_menu.draw_icon(self.surface, *nav.curved_footer_bottom_center())
         else:
@@ -1547,7 +1600,7 @@ class RoundTouchDisplay:
         if self.screen == SCREEN_AIRPORT:
             # Stays up until the footer radar button.
             return None
-        if self.screen in (SCREEN_RADAR, SCREEN_CLOCK, SCREEN_ANALOG_CLOCK, SCREEN_ANALOG_NIGHT, SCREEN_FLIEGER_CLOCK, SCREEN_MOON, SCREEN_FORECAST):
+        if self.screen in (SCREEN_RADAR, SCREEN_ANALOG_CLOCK, SCREEN_ANALOG_NIGHT, SCREEN_FLIEGER_CLOCK, SCREEN_MOON, SCREEN_CLOCK):
             return None
         if self.screen == SCREEN_FLIP_BOARD:
             # Pinned means it stays until the user leaves.
@@ -1838,7 +1891,7 @@ class RoundTouchDisplay:
 
     def _maybe_auto_ota(self) -> None:
         """Install a scheduled / off-hours update when the panel is idle."""
-        if self.screen not in (SCREEN_RADAR, SCREEN_CLOCK, SCREEN_FORECAST):
+        if self.screen not in (SCREEN_RADAR, SCREEN_CLOCK):
             return
         try:
             from utilities import atc_audio, updater
@@ -1876,6 +1929,7 @@ class RoundTouchDisplay:
             self._system_confirm or "",
             bool(self._tracking_cleared_popup),
             bool(self._santa_joke_popup),
+            wifi_picker.state_key() if self._atc_picker == wifi_picker.KIND else None,
         )
 
     def _capture_timeout_rot_base(self) -> None:
@@ -1948,6 +2002,7 @@ class RoundTouchDisplay:
             return SCREEN_ANALOG_NIGHT
         if face == "flieger":
             return SCREEN_FLIEGER_CLOCK
+        # "digital": the clock with weather and the 5-day trend.
         return SCREEN_CLOCK
 
     def _open_preferred_clock(self) -> None:
@@ -1958,7 +2013,7 @@ class RoundTouchDisplay:
         return (
             self._auto_idle_clock
             and settings.auto_idle_clock_enabled()
-            and self.screen in (SCREEN_CLOCK, SCREEN_ANALOG_CLOCK, SCREEN_ANALOG_NIGHT, SCREEN_FLIEGER_CLOCK, SCREEN_MOON, SCREEN_FLIP_BOARD, SCREEN_FORECAST)
+            and self.screen in (SCREEN_ANALOG_CLOCK, SCREEN_ANALOG_NIGHT, SCREEN_FLIEGER_CLOCK, SCREEN_MOON, SCREEN_FLIP_BOARD, SCREEN_CLOCK)
             and radar.visible_in_range_count(self.flights) == 0
         )
 
@@ -2044,7 +2099,7 @@ class RoundTouchDisplay:
             logger.debug("Alert reflash on radar entry failed", exc_info=True)
 
     def _open_screen(self, screen: str):
-        if screen in (SCREEN_CLOCK, SCREEN_ANALOG_CLOCK, SCREEN_ANALOG_NIGHT, SCREEN_FLIEGER_CLOCK, SCREEN_MOON, SCREEN_FLIP_BOARD, SCREEN_FORECAST, SCREEN_ISS):
+        if screen in (SCREEN_ANALOG_CLOCK, SCREEN_ANALOG_NIGHT, SCREEN_FLIEGER_CLOCK, SCREEN_MOON, SCREEN_FLIP_BOARD, SCREEN_CLOCK, SCREEN_ISS):
             self._last_clock_minute = -1
             self._last_clock_draw = 0.0
         previous = self.screen
@@ -2103,8 +2158,6 @@ class RoundTouchDisplay:
         self._note_activity()
         self._invalidate_timeout_content_cache()
         self.screen = screen
-        if screen == SCREEN_CLOCK:
-            self._safe_draw()
 
     def _apply_display_row(self, page: int, row: int):
         action = info.display_action_at(page, row)
@@ -2338,8 +2391,11 @@ class RoundTouchDisplay:
         if (
             kind not in info.LIST_PICKER_KINDS
             and kind not in info.TARGETS_EDITOR_KINDS
+            and kind != wifi_picker.KIND
         ):
             return
+        if kind == wifi_picker.KIND:
+            wifi_picker.open_sheet()
         if kind == "channel" and not settings.atc_airport():
             return
         info.invalidate_atc_labels()
@@ -2351,6 +2407,8 @@ class RoundTouchDisplay:
         self._atc_picker_pressed_id = None
 
     def _close_atc_picker(self) -> None:
+        if self._atc_picker == wifi_picker.KIND:
+            wifi_picker.close_sheet()
         self._atc_picker = None
         self._atc_picker_scroll.reset()
         self._atc_picker_drag_y = None
@@ -2457,6 +2515,17 @@ class RoundTouchDisplay:
             self._close_atc_picker()
             return
         action, value = hit
+        if self._atc_picker == wifi_picker.KIND:
+            result = wifi_picker.handle_tap(action, value)
+            if result == "close":
+                self._close_atc_picker()
+            elif result == "qr":
+                self._close_atc_picker()
+                self._open_wifi_setup_qr()
+                return
+            self._note_activity()
+            self._safe_draw()
+            return
         if action in ("close", "outside"):
             self._close_atc_picker()
             return
@@ -3767,7 +3836,7 @@ class RoundTouchDisplay:
             off_hours.in_off_hours()
             and off_hours.prefs().get("mode") == "clock"
             and self.screen
-            not in (SCREEN_CLOCK, SCREEN_ANALOG_CLOCK, SCREEN_ANALOG_NIGHT, SCREEN_FLIEGER_CLOCK, SCREEN_MOON, SCREEN_FLIP_BOARD, SCREEN_FORECAST)
+            not in (SCREEN_ANALOG_CLOCK, SCREEN_ANALOG_NIGHT, SCREEN_FLIEGER_CLOCK, SCREEN_MOON, SCREEN_FLIP_BOARD, SCREEN_CLOCK)
         ):
             pct = day_pct
         pct = self._idle_protection_percent(pct)
@@ -4815,7 +4884,9 @@ class RoundTouchDisplay:
 
     def _breadcrumb_tapped(self, x: int, y: int) -> bool:
         """Screen-aware breadcrumb hit: curved band on curved-chrome screens."""
-        if self.screen in (SCREEN_FLIP_BOARD, SCREEN_ISS):
+        if self.screen in (SCREEN_FLIP_BOARD, SCREEN_ISS, SCREEN_CLOCK):
+            # Clock: the header time toggles 12/24 h (clock.tap_action);
+            # the bell beside it opens the alarm.
             return False
         if self.screen == SCREEN_AIRPORT:
             # The name pill is the back target. The wide rim band was catching
@@ -4824,7 +4895,7 @@ class RoundTouchDisplay:
             return nav.tap_curved_breadcrumb_pill(x, y, [label])
         if self.screen in (
             SCREEN_SETTINGS, SCREEN_DETAILS, SCREEN_FLIGHT, SCREEN_FIRE, SCREEN_QUAKE,
-            SCREEN_FORECAST, SCREEN_UPDATE_NOTES,
+            SCREEN_UPDATE_NOTES,
             SCREEN_TRACKED,
         ):
             return nav.tap_breadcrumb_curved(x, y)
@@ -4922,6 +4993,14 @@ class RoundTouchDisplay:
             else:
                 self._execute_system_action(action)
 
+    def _open_wifi_setup_qr(self) -> None:
+        """Open the QR setup hotspot screen (from the Wi-Fi picker)."""
+        if wifi_setup_util.skip_requested():
+            logger.info("Start Wi-Fi setup ignored — FLIGHTSCNR_SKIP_WIFI_SETUP set")
+            return
+        self._enter_wifi_setup(reason="manual-settings")
+        self._safe_draw()
+
     def _execute_system_action(self, action: str):
         """Run reboot / shutdown / app restart / Wi-Fi setup after confirmation."""
         if action == "location_wifi":
@@ -4931,10 +5010,8 @@ class RoundTouchDisplay:
             info.invalidate_atc_labels()
             return
         if action == "wifi_setup":
-            if wifi_setup_util.skip_requested():
-                logger.info("Start Wi-Fi setup ignored — FLIGHTSCNR_SKIP_WIFI_SETUP set")
-                return
-            self._enter_wifi_setup(reason="manual-settings")
+            # System › Wi-Fi opens the picker; the QR hotspot is a row in it.
+            self._open_atc_picker(wifi_picker.KIND)
             self._safe_draw()
             return
 
@@ -5121,8 +5198,8 @@ class RoundTouchDisplay:
             return
 
         if swipe != input_handler.SWIPE_NONE and self.screen not in (
-            SCREEN_RADAR, SCREEN_CLOCK, SCREEN_ANALOG_CLOCK, SCREEN_ANALOG_NIGHT,
-            SCREEN_FLIEGER_CLOCK, SCREEN_MOON, SCREEN_FLIP_BOARD, SCREEN_FORECAST,
+            SCREEN_RADAR, SCREEN_ANALOG_CLOCK, SCREEN_ANALOG_NIGHT,
+            SCREEN_FLIEGER_CLOCK, SCREEN_MOON, SCREEN_FLIP_BOARD, SCREEN_CLOCK,
         ):
             self._note_activity()
 
@@ -5256,13 +5333,7 @@ class RoundTouchDisplay:
         ):
             self._return_to_radar()
             self._safe_draw()
-        elif swipe == input_handler.SWIPE_RIGHT and self.screen == SCREEN_CLOCK:
-            self._open_screen(SCREEN_FORECAST)
-            self._safe_draw()
-        elif swipe == input_handler.SWIPE_LEFT and self.screen == SCREEN_FORECAST:
-            self._open_preferred_clock()
-            self._safe_draw()
-        elif swipe == input_handler.SWIPE_UP and self.screen == SCREEN_FORECAST:
+        elif swipe == input_handler.SWIPE_UP and self.screen == SCREEN_CLOCK:
             self._return_to_radar()
             self._safe_draw()
         elif swipe == input_handler.SWIPE_UP and self.screen == SCREEN_RADAR:
@@ -5285,9 +5356,6 @@ class RoundTouchDisplay:
         ):
             self._open_screen(SCREEN_DETAILS)
             self._note_activity()
-            self._safe_draw()
-        elif swipe == input_handler.SWIPE_UP and self.screen == SCREEN_CLOCK:
-            self._return_to_radar()
             self._safe_draw()
         elif (
             self.screen in (SCREEN_FLIGHT, SCREEN_FIRE, SCREEN_QUAKE, SCREEN_UPDATE_NOTES)
@@ -5343,8 +5411,6 @@ class RoundTouchDisplay:
         if tap and self._breadcrumb_tapped(tap[0], tap[1]) and self.screen != SCREEN_RADAR:
             if self.screen in (SCREEN_TRACKED, SCREEN_LIVE):
                 self._return_to_radar()
-            elif self.screen == SCREEN_FORECAST:
-                self._open_preferred_clock()
             elif self.screen == SCREEN_SETTINGS:
                 prev = info.prev_page(self.settings_page)
                 if prev is not None:
@@ -5629,21 +5695,6 @@ class RoundTouchDisplay:
         elif tap and self.screen in (SCREEN_ANALOG_CLOCK, SCREEN_ANALOG_NIGHT, SCREEN_FLIEGER_CLOCK):
             # Full-screen face — no footer; navigation is swipe-only.
             self._note_activity()
-        elif tap and self.screen == SCREEN_CLOCK:
-            from display.round_touch.screens import alarm as alarm_ui
-
-            action = clock.tap_footer_action(tap[0], tap[1])
-            if alarm_ui.clock_icon_hit(tap[0], tap[1]):
-                alarm_ui.open_editor()
-                self._note_activity()
-                self._safe_draw()
-            elif action == "radar":
-                self._return_to_radar()
-                self._safe_draw()
-            elif clock.tap_on_time(tap[0], tap[1]):
-                settings.toggle_clock_format()
-                self._note_activity()
-                self._safe_draw()
         elif tap and self.screen == SCREEN_FLIP_BOARD:
             if aircraft_tile.is_open():
                 # While the tile is up it owns the screen: any tap closes it
@@ -5721,10 +5772,17 @@ class RoundTouchDisplay:
                 self._scroll_momentum_v = 0.0
                 self._note_activity()
                 self._safe_draw()
-        elif tap and self.screen == SCREEN_FORECAST:
-            action = forecast.tap_footer_action(tap[0], tap[1])
-            if action == "radar":
-                self._return_to_radar()
+        elif tap and self.screen == SCREEN_CLOCK:
+            action = clock.tap_action(tap[0], tap[1])
+            if action == "alarm":
+                from display.round_touch.screens import alarm as alarm_ui
+
+                alarm_ui.open_editor()
+                self._note_activity()
+                self._safe_draw()
+            elif action == "time":
+                settings.toggle_clock_format()
+                self._note_activity()
                 self._safe_draw()
             else:
                 from display.round_touch import weather_data
@@ -5863,7 +5921,7 @@ class RoundTouchDisplay:
         # In off-hours clock mode, keep clock/forecast screens stable instead of
         # timing out back to radar (prevents clock<->radar flicker).
         if (
-            self.screen in (SCREEN_CLOCK, SCREEN_ANALOG_CLOCK, SCREEN_ANALOG_NIGHT, SCREEN_FLIEGER_CLOCK, SCREEN_MOON, SCREEN_FLIP_BOARD, SCREEN_FORECAST)
+            self.screen in (SCREEN_ANALOG_CLOCK, SCREEN_ANALOG_NIGHT, SCREEN_FLIEGER_CLOCK, SCREEN_MOON, SCREEN_FLIP_BOARD, SCREEN_CLOCK)
             and off_hours.in_off_hours()
             and off_hours.force_clock_enabled()
         ):
@@ -5886,7 +5944,7 @@ class RoundTouchDisplay:
         timeout_s = self._timeout_duration_s()
         if timeout_s is None:
             # Clock/forecast use their own duration but share activity timestamp.
-            if self.screen in (SCREEN_CLOCK, SCREEN_ANALOG_CLOCK, SCREEN_ANALOG_NIGHT, SCREEN_FLIEGER_CLOCK, SCREEN_MOON, SCREEN_FLIP_BOARD, SCREEN_FORECAST):
+            if self.screen in (SCREEN_ANALOG_CLOCK, SCREEN_ANALOG_NIGHT, SCREEN_FLIEGER_CLOCK, SCREEN_MOON, SCREEN_FLIP_BOARD, SCREEN_CLOCK):
                 timeout_s = float(settings.clock_timeout_s())
             else:
                 return
@@ -6072,7 +6130,7 @@ class RoundTouchDisplay:
         self._safe_draw()
 
     def _tick_clock(self):
-        if self.screen not in (SCREEN_CLOCK, SCREEN_ANALOG_CLOCK, SCREEN_ANALOG_NIGHT, SCREEN_FLIEGER_CLOCK, SCREEN_MOON, SCREEN_FLIP_BOARD, SCREEN_FORECAST):
+        if self.screen not in (SCREEN_ANALOG_CLOCK, SCREEN_ANALOG_NIGHT, SCREEN_FLIEGER_CLOCK, SCREEN_MOON, SCREEN_FLIP_BOARD, SCREEN_CLOCK):
             return
         now = time.time()
         if self.screen == SCREEN_FLIP_BOARD and aircraft_tile.tick():
@@ -6118,7 +6176,7 @@ class RoundTouchDisplay:
             weather_data.request_fetch_now()
             radar_hud.rebuild_overlay()
             self._weather_redraw_pending = True
-            if self.screen in (SCREEN_CLOCK, SCREEN_ANALOG_CLOCK, SCREEN_ANALOG_NIGHT, SCREEN_FLIEGER_CLOCK, SCREEN_MOON, SCREEN_FLIP_BOARD, SCREEN_FORECAST):
+            if self.screen in (SCREEN_ANALOG_CLOCK, SCREEN_ANALOG_NIGHT, SCREEN_FLIEGER_CLOCK, SCREEN_MOON, SCREEN_FLIP_BOARD, SCREEN_CLOCK):
                 self._safe_draw()
             logger.info("Manual weather refresh completed")
         except Exception:
@@ -6197,12 +6255,11 @@ class RoundTouchDisplay:
             if (
                 self._auto_idle_clock
                 and self.screen in (
-                    SCREEN_CLOCK,
                     SCREEN_ANALOG_CLOCK,
                     SCREEN_ANALOG_NIGHT,
                     SCREEN_FLIEGER_CLOCK,
                     SCREEN_MOON,
-                    SCREEN_FORECAST,
+                    SCREEN_CLOCK,
                 )
                 and current_has_traffic
             ):
@@ -6246,12 +6303,11 @@ class RoundTouchDisplay:
             if (
                 self._auto_idle_clock
                 and self.screen in (
-                    SCREEN_CLOCK,
                     SCREEN_ANALOG_CLOCK,
                     SCREEN_ANALOG_NIGHT,
                     SCREEN_FLIEGER_CLOCK,
                     SCREEN_MOON,
-                    SCREEN_FORECAST,
+                    SCREEN_CLOCK,
                 )
             ):
                 self._return_to_radar()
@@ -6311,12 +6367,11 @@ class RoundTouchDisplay:
         if (
             self._auto_idle_clock
             and self.screen in (
-                SCREEN_CLOCK,
                 SCREEN_ANALOG_CLOCK,
                 SCREEN_ANALOG_NIGHT,
                 SCREEN_FLIEGER_CLOCK,
                 SCREEN_MOON,
-                SCREEN_FORECAST,
+                SCREEN_CLOCK,
             )
             and current_has_traffic
         ):
@@ -6352,7 +6407,7 @@ class RoundTouchDisplay:
             SCREEN_FLIEGER_CLOCK,
         )
         # Open preferred from radar/etc., or switch day↔night if already on a clock.
-        if self.screen not in (*clock_faces, SCREEN_FORECAST):
+        if self.screen not in clock_faces:
             self._open_screen(want)
             self._safe_draw()
         elif self.screen in clock_faces and self.screen != want:
@@ -6592,12 +6647,11 @@ class RoundTouchDisplay:
                 radar.expire_frame_layer()
                 # Don't bury attention on Idle clock / forecast — jump back to radar.
                 if self.screen in (
-                    SCREEN_CLOCK,
                     SCREEN_ANALOG_CLOCK,
                     SCREEN_ANALOG_NIGHT,
                     SCREEN_FLIEGER_CLOCK,
                     SCREEN_MOON,
-                    SCREEN_FORECAST,
+                    SCREEN_CLOCK,
                 ):
                     self._return_to_radar()
                     self._safe_draw()
@@ -7430,6 +7484,12 @@ class RoundTouchDisplay:
                     self._atc_power_redraw = False
                     if self.screen == SCREEN_SETTINGS:
                         self._safe_draw()
+                if (
+                    self._atc_picker == wifi_picker.KIND
+                    and wifi_picker.tick()
+                    and self.screen == SCREEN_SETTINGS
+                ):
+                    self._safe_draw()
 
                 if self._live_map_redraw and self.screen == SCREEN_LIVE:
                     self._live_map_redraw = False
@@ -7456,7 +7516,6 @@ class RoundTouchDisplay:
 
                 if self._weather_redraw_pending and self.screen in (
                     SCREEN_CLOCK,
-                    SCREEN_FORECAST,
                     SCREEN_RADAR,
                 ):
                     self._weather_redraw_pending = False
@@ -7469,6 +7528,7 @@ class RoundTouchDisplay:
                     self._safe_draw()
 
                 # Re-open captive setup if known Wi-Fi stays down past the grace window.
+                self._tick_boot_wifi_probe()
                 self._tick_wifi_link()
                 self._tick_wifi_enter_request()
                 self._tick_map_refetch_request()
@@ -7554,7 +7614,7 @@ class RoundTouchDisplay:
                     if (now_draw - self._last_static_draw) * 1000 >= theme.SWEEP_FRAME_MS:
                         self._last_static_draw = now_draw
                         self._safe_draw()
-                elif self.screen in (SCREEN_CLOCK, SCREEN_ANALOG_CLOCK, SCREEN_ANALOG_NIGHT, SCREEN_FLIEGER_CLOCK, SCREEN_MOON, SCREEN_FLIP_BOARD, SCREEN_FORECAST):
+                elif self.screen in (SCREEN_ANALOG_CLOCK, SCREEN_ANALOG_NIGHT, SCREEN_FLIEGER_CLOCK, SCREEN_MOON, SCREEN_FLIP_BOARD, SCREEN_CLOCK):
                     self._tick_clock()
                 elif self.screen in (SCREEN_TRACKED, SCREEN_LIVE):
                     tracked.tick_marquee()
