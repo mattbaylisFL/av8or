@@ -13,7 +13,7 @@ import math
 import os
 import pygame
 
-from display.round_touch import theme
+from display.round_touch import aa_draw, theme
 from i18n import tr
 
 
@@ -181,45 +181,66 @@ def draw_slider(
     """Draw a horizontal 0–100 slider; returns the track rect."""
     track_h = max(6, theme.s(10))
     rect = pygame.Rect(int(track_x), int(track_cy) - track_h // 2, int(track_w), track_h)
-    pygame.draw.rect(surface, SLIDER_TRACK, rect, border_radius=track_h // 2)
+    aa_draw.rect(surface, SLIDER_TRACK, rect, border_radius=track_h // 2)
     frac = max(0.0, min(100.0, float(pct))) / 100.0
     fill_w = int(round(frac * track_w))
     if fill_w > 0:
         if fill_color is None:
             fill_color = theme.SWEEP if enabled else theme.SWEEP_TRAIL
-        pygame.draw.rect(
+        aa_draw.rect(
             surface,
             fill_color,
             pygame.Rect(rect.x, rect.y, fill_w, track_h),
             border_radius=track_h // 2,
         )
     knob_r = max(6, theme.s(7))
-    pygame.draw.circle(
+    aa_draw.circle(
         surface, SWITCH_KNOB_ON, (rect.x + fill_w, int(track_cy)), knob_r
     )
     return rect
 
 
-def draw_toggle_switch(surface: pygame.Surface, rect: pygame.Rect, on: bool) -> None:
+def draw_toggle_switch(
+    surface: pygame.Surface, rect: pygame.Rect, on: bool, *, key=None
+) -> None:
     """Material 3 style switch: filled track + big thumb when on,
-    outlined track + small thumb when off."""
+    outlined track + small thumb when off.
+
+    With a ``key`` the switch animates when ``on`` changes: the thumb slides
+    (with a small spring), grows or shrinks, and the colours cross-fade.
+    """
+    from display.round_touch import ui_anim
+
+    pos = 1.0 if on else 0.0
+    if key is not None:
+        pos = ui_anim.switch_pos(key, on)
     radius = max(2, rect.height // 2)
-    if on:
-        pygame.draw.rect(surface, theme.GRID, rect, border_radius=radius)
-        pygame.draw.rect(
-            surface, theme.SWEEP, rect, max(1, theme.s(1)), border_radius=radius)
-        knob_r = max(3, radius - max(1, theme.s(2)))
-        knob_x = rect.right - radius
-        pygame.draw.circle(
-            surface, SWITCH_KNOB_ON, (int(knob_x), rect.centery), knob_r)
-    else:
-        pygame.draw.rect(surface, SWITCH_OFF_FILL, rect, border_radius=radius)
-        pygame.draw.rect(
-            surface, theme.HINT, rect, max(1, theme.s(2)), border_radius=radius)
-        knob_r = max(3, radius - max(2, theme.s(5)))
-        knob_x = rect.left + radius
-        pygame.draw.circle(
-            surface, SWITCH_KNOB_OFF, (int(knob_x), rect.centery), knob_r)
+    # Colours fade on the clamped position; the knob may overshoot a little.
+    k = max(0.0, min(1.0, pos))
+    fill = ui_anim.mix(SWITCH_OFF_FILL, theme.GRID, k) if 0.0 < k < 1.0 else (
+        theme.GRID if k >= 1.0 else SWITCH_OFF_FILL)
+    border = ui_anim.mix(theme.HINT, theme.SWEEP, k) if 0.0 < k < 1.0 else (
+        theme.SWEEP if k >= 1.0 else theme.HINT)
+    knob_col = ui_anim.mix(SWITCH_KNOB_OFF, SWITCH_KNOB_ON, k) if 0.0 < k < 1.0 else (
+        SWITCH_KNOB_ON if k >= 1.0 else SWITCH_KNOB_OFF)
+    border_w = max(1, theme.s(1)) if k >= 0.5 else max(1, theme.s(2))
+    aa_draw.rect(surface, fill, rect, border_radius=radius)
+    aa_draw.rect(surface, border, rect, border_w, border_radius=radius)
+    r_on = max(3, radius - max(1, theme.s(2)))
+    r_off = max(3, radius - max(2, theme.s(5)))
+    knob_r = int(round(r_off + (r_on - r_off) * k))
+    x_off = rect.left + radius
+    x_on = rect.right - radius
+    knob_x = x_off + (x_on - x_off) * pos
+    # Mid-slide the knob stretches a touch, like a finger pushing it.
+    if 0.0 < pos < 1.0 and key is not None:
+        stretch = int(round(knob_r * 0.35 * math.sin(math.pi * k)))
+        if stretch > 0:
+            pill = pygame.Rect(0, 0, knob_r * 2 + stretch, knob_r * 2)
+            pill.center = (int(round(knob_x)), rect.centery)
+            aa_draw.rect(surface, knob_col, pill, border_radius=knob_r)
+            return
+    aa_draw.circle(surface, knob_col, (int(round(knob_x)), rect.centery), knob_r)
 
 
 def draw_center_line(
@@ -244,6 +265,11 @@ def draw_dashed_circle(surface, center, radius, color, width=2, *, colors=None):
 
     ``colors`` (optional) cycles the dashes through several colours, e.g.
     red and white for a candy-cane ring.
+
+    Each dash is a solid core (``pygame.draw.lines``) with anti-aliased
+    edges (``aalines`` at the inner and outer rim), one C call per pass —
+    the rings are redrawn every frame while panning, so this stays close
+    to the cost of the old raw dashes.
     """
     if radius <= 0:
         return
@@ -252,6 +278,8 @@ def draw_dashed_circle(surface, center, radius, color, width=2, *, colors=None):
     gap = max(1.0, float(theme.GRID_DASH_GAP))
     pattern = dash + gap
     cx, cy = center
+    w = max(1, int(width))
+    half = (w - 1) / 2.0
 
     # Fine angular steps keep the ring circular instead of polygonal.
     steps = max(360, int(math.ceil(2 * math.pi * radius / 2.0)))
@@ -265,16 +293,25 @@ def draw_dashed_circle(surface, center, radius, color, width=2, *, colors=None):
     def flush():
         if len(run) >= 2:
             c = colors[dash_no[0] % len(colors)] if colors else color
-            pygame.draw.lines(surface, c, False, run, width)
+            if w == 1:
+                pygame.draw.aalines(surface, c, False, [
+                    (cx + radius * co, cy + radius * si) for co, si in run])
+            else:
+                if w > 2:
+                    pygame.draw.lines(surface, c, False, [  # aa-edged
+                        (int(round(cx + radius * co)), int(round(cy + radius * si)))
+                        for co, si in run], w - 1)
+                for rr in (radius - half, radius + half):
+                    pygame.draw.aalines(surface, c, False, [
+                        (cx + rr * co, cy + rr * si) for co, si in run])
             dash_no[0] += 1
         run.clear()
 
     for i in range(steps + 1):
         angle = i * angle_step
         in_dash = (arc_pos % pattern) < dash
-        pt = (int(cx + radius * math.cos(angle)), int(cy + radius * math.sin(angle)))
         if in_dash:
-            run.append(pt)
+            run.append((math.cos(angle), math.sin(angle)))
         elif run:
             flush()
         arc_pos += arc_step
@@ -304,11 +341,11 @@ def draw_dashed_line(surface, start, end, color, width=2, *, colors=None):
     while pos < length:
         seg_end = min(pos + dash, length)
         if seg_end > pos:
-            pygame.draw.line(
+            aa_draw.line(
                 surface,
                 colors[n % len(colors)] if colors else color,
-                (int(x0 + dx * pos), int(y0 + dy * pos)),
-                (int(x0 + dx * seg_end), int(y0 + dy * seg_end)),
+                (x0 + dx * pos, y0 + dy * pos),
+                (x0 + dx * seg_end, y0 + dy * seg_end),
                 width,
             )
         n += 1
@@ -422,10 +459,10 @@ def _draw_candy_spine(overlay, lc, angle_deg: float, radius: float) -> None:
     # Dark edge first so the cane reads on light and dark maps alike.
     edge = [pt(p) for p in centre]
     ew = int(half * 2 + 3)
-    pygame.draw.lines(overlay, (40, 10, 12, 210), False, edge, ew)
+    aa_draw.lines(overlay, (40, 10, 12, 210), False, edge, ew)
     for red, poly in strips:
         color = CANDY_RED if red else CANDY_WHITE
-        pygame.draw.polygon(overlay, (*color, 255), [pt(p) for p in poly])
+        aa_draw.polygon(overlay, (*color, 255), [pt(p) for p in poly])
 
 
 def _sweep_overlay_surface(width: int, height: int) -> pygame.Surface:
@@ -519,7 +556,7 @@ def draw_sweep_line(
         alpha = max(0, min(70, int(round(55 * fade))))
         if alpha < 3:
             continue
-        pygame.draw.polygon(
+        aa_draw.polygon(
             overlay,
             (*accent, alpha),
             [(lcx, lcy), _local(angle_deg - trail_deg * t0), _local(angle_deg - trail_deg * t1)],
@@ -535,7 +572,7 @@ def draw_sweep_line(
         alpha = max(0, min(200, int(round(185 * fade))))
         if alpha < 4:
             continue
-        pygame.draw.polygon(
+        aa_draw.polygon(
             overlay,
             (*accent, alpha),
             [(lcx, lcy), _local(angle_deg - trail_deg * t0), _local(angle_deg - trail_deg * t1)],
@@ -548,7 +585,7 @@ def draw_sweep_line(
 
     # Bright leading edge (narrow wedge + AA spine).
     tip_rgb = tuple(min(255, int(c) + 40) for c in accent)
-    pygame.draw.polygon(
+    aa_draw.polygon(
         overlay,
         (*tip_rgb, 245),
         [(lcx, lcy), _local(angle_deg + edge_span * 0.2), _local(angle_deg - edge_span * 0.85)],
@@ -1067,7 +1104,7 @@ def apply_round_bezel(surface: pygame.Surface):
     if _bezel_overlay is None or _bezel_key != key:
         _bezel_overlay = pygame.Surface(size, pygame.SRCALPHA)
         _bezel_overlay.fill((*theme.BG, 255))
-        pygame.draw.circle(
+        aa_draw.circle(
             _bezel_overlay,
             (0, 0, 0, 0),
             (theme.CENTER_X, theme.CENTER_Y),

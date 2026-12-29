@@ -22,7 +22,7 @@ import time
 
 import pygame
 
-from display.round_touch import draw, keyboard, theme
+from display.round_touch import draw, keyboard, theme, ui_anim, aa_draw
 from i18n import tr
 from utilities import wifi_setup
 
@@ -43,6 +43,8 @@ _join_ssid = ""
 _join_row: dict | None = None
 _last_job_poll = 0.0
 _redraw = False
+# ui_anim badge key for the join / forget result next to the notice.
+_RESULT_KEY = "wifi_result"
 _kb: keyboard.KeyboardState | None = None
 _kb_flash_pending = False
 
@@ -205,7 +207,9 @@ def _start_join(row: dict, password: str = "") -> None:
         ok, msg = wifi_setup.start_join(row["ssid"], password)
     if not ok:
         _notice, _notice_ok = msg or tr("settings.wifi.failed"), False
+        ui_anim.start_result(_RESULT_KEY, False, tag=_notice)
         return
+    ui_anim.clear_result(_RESULT_KEY)
     _joining, _join_ssid = True, row["ssid"]
     _join_row = dict(row) if row.get("profile") and not password else None
     _notice, _notice_ok = tr("settings.wifi.joining", ssid=row["ssid"]), True
@@ -222,6 +226,7 @@ def _forget_worker(ssid: str) -> None:
         _notice, _notice_ok = tr("settings.wifi.forgotten", ssid=ssid), True
     else:
         _notice, _notice_ok = msg or tr("settings.wifi.failed"), False
+    ui_anim.start_result(_RESULT_KEY, ok, tag=_notice)
     _set_redraw()
     refresh(rescan=False)
 
@@ -374,6 +379,7 @@ def tick() -> bool:
                     _notice_ok = False
                     if job.get("reason") == "auth" and _join_row is not None and _kb is None:
                         _set_auth_confirm(_join_row)
+                ui_anim.start_result(_RESULT_KEY, state == "ok", tag=_notice)
                 refresh(rescan=False)
                 redraw = True
     return redraw
@@ -402,7 +408,7 @@ def state_key() -> tuple:
 def _draw_check(surface, center, color) -> None:
     cx, cy = center
     u = theme.s(5)
-    pygame.draw.lines(
+    aa_draw.lines(
         surface, color, False,
         [(cx - u, cy), (cx - u // 3, cy + u * 2 // 3), (cx + u, cy - u * 2 // 3)],
         max(2, theme.s(2)),
@@ -414,10 +420,10 @@ def _draw_lock(surface, center, color) -> None:
     w, h = theme.s(9), theme.s(7)
     body = pygame.Rect(0, 0, w, h)
     body.midtop = (cx, cy - theme.s(1))
-    pygame.draw.rect(surface, color, body, border_radius=max(1, theme.s(1)))
+    aa_draw.rect(surface, color, body, border_radius=max(1, theme.s(1)))
     arc = pygame.Rect(0, 0, w - theme.s(3), theme.s(8))
     arc.midbottom = (cx, body.top + theme.s(3))
-    pygame.draw.ellipse(surface, color, arc, max(1, theme.s(1)))
+    aa_draw.ellipse(surface, color, arc, max(1, theme.s(1)))
 
 
 def _draw_bars(surface, origin, bars: int, color, dim) -> None:
@@ -426,7 +432,7 @@ def _draw_bars(surface, origin, bars: int, color, dim) -> None:
     for i in range(3):
         h = theme.s(5) + i * theme.s(4)
         r = pygame.Rect(x + i * (bw + gap), base - h, bw, h)
-        pygame.draw.rect(surface, color if i < bars else dim, r)
+        aa_draw.rect(surface, color if i < bars else dim, r)
 
 
 def _wrap(font, text: str, width: int) -> list[str]:
@@ -536,9 +542,9 @@ def draw_sheet(surface, *, scroll_offset: int = 0, pressed_id: str | None = None
     close_rect = pygame.Rect(0, 0, close_size, close_size)
     close_rect.midleft = (title_rect.right + theme.s(22), title_rect.centery)
     inset, xw = max(6, theme.s(7)), max(2, theme.s(2))
-    pygame.draw.line(surface, theme.LABEL, (close_rect.left + inset, close_rect.top + inset),
+    aa_draw.line(surface, theme.LABEL, (close_rect.left + inset, close_rect.top + inset),
                      (close_rect.right - inset, close_rect.bottom - inset), xw)
-    pygame.draw.line(surface, theme.LABEL, (close_rect.right - inset, close_rect.top + inset),
+    aa_draw.line(surface, theme.LABEL, (close_rect.right - inset, close_rect.top + inset),
                      (close_rect.left + inset, close_rect.bottom - inset), xw)
     hits.append(("close", "", close_rect.inflate(theme.s(10), theme.s(10))))
     y = max(title_rect.bottom, close_rect.bottom) + theme.s(4)
@@ -546,10 +552,25 @@ def draw_sheet(surface, *, scroll_offset: int = 0, pressed_id: str | None = None
     notice = _notice or (tr("settings.wifi.load_failed") if err and ov is None else "")
     if notice:
         color = theme.SWEEP if _notice_ok and not err else (235, 110, 90)
+        badge = theme.s(14)
         width = int(2 * half_chord(y, y + hint_font.get_linesize() * 2, r_in)) - theme.s(24)
-        for line in _wrap(hint_font, notice, width)[:2]:
+        width -= badge + theme.s(6)
+        badge_res = None if _joining else ui_anim.result(_RESULT_KEY, tag=notice)
+        for i, line in enumerate(_wrap(hint_font, notice, width)[:2]):
             img = hint_font.render(line, True, color)
-            surface.blit(img, img.get_rect(midtop=(cx, y)))
+            rect = img.get_rect(midtop=(cx, y))
+            if i == 0 and (_joining or badge_res is not None):
+                # Busy spinner while joining; tick / cross once it is done.
+                rect.x += (badge + theme.s(6)) // 2
+                icon_c = (rect.left - theme.s(6) - badge // 2, rect.centery)
+                if _joining:
+                    ui_anim.draw_spinner(surface, icon_c, badge // 2, theme.SWEEP,
+                                         max(2, theme.s(2)))
+                else:
+                    ok, prog = badge_res
+                    ui_anim.draw_result(surface, icon_c, badge, ok, prog,
+                                        ok_color=theme.SWEEP, width=max(2, theme.s(2)))
+            surface.blit(img, rect)
             y += hint_font.get_linesize()
     y += theme.s(8)
 
@@ -605,12 +626,19 @@ def draw_sheet(surface, *, scroll_offset: int = 0, pressed_id: str | None = None
         focus = pressed == hit_id or (kind == "net" and row["active"])
         fill = info._CARD_FILL_FOCUS if focus else info._CARD_FILL
         border = theme.SWEEP if focus else info._CARD_BORDER
-        pygame.draw.rect(surface, fill, rect, border_radius=radius)
-        pygame.draw.rect(surface, border, rect, max(1, theme.s(2)) if focus else 1,
+        aa_draw.rect(surface, fill, rect, border_radius=radius)
+        aa_draw.rect(surface, border, rect, max(1, theme.s(2)) if focus else 1,
                          border_radius=radius)
         if kind == "action":
             img = body_font.render(row["label"], True, theme.SWEEP)
-            surface.blit(img, img.get_rect(center=rect.center))
+            label_rect = img.get_rect(center=rect.center)
+            if hit_id == "scan" and loading:
+                spin = theme.s(7)
+                label_rect.x += spin + theme.s(4)
+                ui_anim.draw_spinner(
+                    surface, (label_rect.left - theme.s(8) - spin, rect.centery),
+                    spin, theme.SWEEP, max(2, theme.s(2)))
+            surface.blit(img, label_rect)
         else:
             dim = not row["in_range"]
             text_color = theme.HINT if dim else theme.LABEL
@@ -670,9 +698,9 @@ def _draw_keyboard_sheet(surface, state: keyboard.KeyboardState, hits: list) -> 
                                                   title_y + close_size // 2)))
     close_rect = pygame.Rect(field.right - close_size, title_y, close_size, close_size)
     inset, xw = max(5, theme.s(6)), max(2, theme.s(2))
-    pygame.draw.line(surface, theme.LABEL, (close_rect.left + inset, close_rect.top + inset),
+    aa_draw.line(surface, theme.LABEL, (close_rect.left + inset, close_rect.top + inset),
                      (close_rect.right - inset, close_rect.bottom - inset), xw)
-    pygame.draw.line(surface, theme.LABEL, (close_rect.right - inset, close_rect.top + inset),
+    aa_draw.line(surface, theme.LABEL, (close_rect.right - inset, close_rect.top + inset),
                      (close_rect.left + inset, close_rect.bottom - inset), xw)
     hits.append(("close", "", close_rect.inflate(theme.s(8), theme.s(8))))
 
@@ -699,7 +727,7 @@ def _draw_keyboard_sheet(surface, state: keyboard.KeyboardState, hits: list) -> 
         surface.blit(img, img.get_rect(midleft=(text_left, field.centery)))
         caret_x = text_left - theme.s(2)
     if int(time.monotonic() * 2) % 2 == 0 or state.text:
-        pygame.draw.line(surface, theme.SWEEP, (caret_x, field.top + theme.s(7)),
+        aa_draw.line(surface, theme.SWEEP, (caret_x, field.top + theme.s(7)),
                          (caret_x, field.bottom - theme.s(7)), max(1, theme.s(2)))
 
     keyboard.draw_keys(surface, state, lay, done_enabled=keyboard_valid(state), hits=hits)
