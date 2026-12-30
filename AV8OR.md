@@ -51,8 +51,12 @@ upstream/main ──merge──▶ sync/upstream ──tests vs. baseline──�
   gate compares against the pre-merge baseline *and* against pure upstream, and
   only blocks failures unique to the merge. A test that fails on upstream itself
   (common for new display-dependent tests) is upstream's problem, not ours.
-- **Upstream workflow changes are never merged.** Our workflows always win.
-  Held-back changes are listed in the release notes.
+- **Upstream workflow changes are never merged automatically.** Our workflows
+  always win. Held-back changes are listed in the release notes. If upstream
+  also ships a test for the held-back workflow, the gate reports that test as a
+  new failure: review the workflow diff, and if it is safe take it by hand
+  (`git checkout upstream/main -- .github/workflows/<file>`) on top of
+  `sync/upstream`. Done for `release.yml` in 2026.12.29.4.
 - GitHub pauses scheduled workflows on a public repo after 60 days without
   activity. Upstream ships almost daily, so this shouldn't happen; if it does,
   re-enable the workflow in the Actions tab.
