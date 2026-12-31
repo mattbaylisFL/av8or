@@ -402,6 +402,8 @@ class RoundTouchDisplay:
         self._vessel_photos: dict[str, dict] = {}
         self._vessel_photo_inflight: set[str] = set()
         self._vessel_photo_miss: set[str] = set()
+        # Lookups that failed (offline, server busy), with when to try again.
+        self._vessel_photo_retry: dict[str, float] = {}
         self._vessel_photo_redraw = False
         self._last_settings_reload = 0.0
         self._off_hours_wake_until = 0.0
@@ -4569,6 +4571,7 @@ class RoundTouchDisplay:
 
     def _maybe_fetch_vessel_photo(self, vessel: dict) -> None:
         from utilities.vessel_photo import (
+            LookupUnavailable,
             fetch_vessel_photo_for,
             get_cached_vessel_photo,
             vessel_photo_cache_key,
@@ -4578,6 +4581,8 @@ class RoundTouchDisplay:
         if not key or key in self._vessel_photos or key in self._vessel_photo_miss:
             return
         if key in self._vessel_photo_inflight:
+            return
+        if time.monotonic() < self._vessel_photo_retry.get(key, 0.0):
             return
 
         cached = get_cached_vessel_photo(
@@ -4608,6 +4613,10 @@ class RoundTouchDisplay:
                 else:
                     self._bound(self._vessel_photo_miss)
                     self._vessel_photo_miss.add(key)
+            except LookupUnavailable as exc:
+                logger.info("[commons] ship photo lookup put off: %s", exc)
+                self._bound(self._vessel_photo_retry)
+                self._vessel_photo_retry[key] = time.monotonic() + 90.0
             finally:
                 self._vessel_photo_inflight.discard(key)
 
@@ -4676,7 +4685,7 @@ class RoundTouchDisplay:
             and not self._overscroll_v
         ):
             return
-        on_iss_crew = self.screen == SCREEN_ISS and iss_screen.show_crew()
+        on_iss_crew = self.screen == SCREEN_ISS and iss_screen.crew_scrolls()
         if (self.screen != SCREEN_SETTINGS and not on_iss_crew) or self.input.is_dragging():
             # A fresh grab owns the list; the spring restarts from the
             # finger's release state, not a stale velocity.
@@ -4815,7 +4824,7 @@ class RoundTouchDisplay:
         self._safe_draw()
 
     def _handle_scroll_drag(self):
-        if self.screen == SCREEN_ISS and iss_screen.show_crew():
+        if self.screen == SCREEN_ISS and iss_screen.crew_scrolls():
             self._follow_finger_scroll()
             return
         if self.screen == SCREEN_SETTINGS and self._atc_picker:
@@ -6189,6 +6198,11 @@ class RoundTouchDisplay:
                 iss_screen.toggle_feed()
                 self._note_activity()
                 self._safe_draw()
+            elif action in ("person", "card"):
+                # A photo card opened or closed; the list keeps its place.
+                self._scroll_momentum_v = 0.0
+                self._note_activity()
+                self._safe_draw()
             elif action in ("toggle", "astronaut"):
                 iss_screen.toggle_crew()
                 self._scroll.reset()
@@ -6385,8 +6399,10 @@ class RoundTouchDisplay:
         Called every loop pass, so any way of leaving the screen (timeout, swipe,
         Home, an alert) stops the stream and hands the speaker back to ATC.
         """
-        if iss_screen.show_live() and self.screen != SCREEN_ISS:
-            iss_screen.set_live(False)
+        if self.screen != SCREEN_ISS:
+            iss_screen.close_card()
+            if iss_screen.show_live():
+                iss_screen.set_live(False)
         want = iss_screen.show_live()
         try:
             from utilities import atc_audio, iss_live
